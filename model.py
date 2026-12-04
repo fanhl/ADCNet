@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 from torch import nn
@@ -102,13 +103,13 @@ class ConnectivityPropagation(nn.Module):
 class NativeOutput:
     mask_logits: torch.Tensor
     base_logits: torch.Tensor
-    centerline_logits: torch.Tensor
-    connection_logits: torch.Tensor
-    coverage_2_logits: torch.Tensor
-    coverage_4_logits: torch.Tensor
+    centerline_logits: Optional[torch.Tensor] = None
+    connection_logits: Optional[torch.Tensor] = None
+    coverage_2_logits: Optional[torch.Tensor] = None
+    coverage_4_logits: Optional[torch.Tensor] = None
 
 
-class NativeCrackNet(nn.Module):
+class ADCNet(nn.Module):
     architecture = ARCHITECTURE
 
     def __init__(self, channels=(24, 48, 96, 160), decoder_channels=48,
@@ -150,7 +151,16 @@ class NativeCrackNet(nn.Module):
         self.residual = nn.Sequential(ConvBlock(decoder_channels + propagation_channels, decoder_channels),
                                       nn.Conv2d(decoder_channels, 1, 1))
 
-    def forward(self, image, valid_mask=None):
+    def inference_parameters(self):
+        """Return parameter count for the inference graph (excluding training-only aux heads)."""
+        excluded = [self.centerline, self.coverage_2, self.coverage_4]
+        if not self.use_propagation:
+            excluded.extend([self.connection, self.reduction, self.residual])
+        excluded_ids = {id(p) for module in excluded for p in module.parameters()}
+        return sum(p.numel() for p in self.parameters() if id(p) not in excluded_ids)
+
+    def forward(self, image, valid_mask=None, *, return_aux=None):
+        compute_aux = self.training if return_aux is None else bool(return_aux)
         features = []
         x = image
         for stage in self.encoder:
@@ -161,13 +171,20 @@ class NativeCrackNet(nn.Module):
         for index in (2, 1, 0):
             x = F.interpolate(x, features[index].shape[-2:], mode="bilinear", align_corners=False)
             x = self.decoder[index](torch.cat((x, self.projections[index](features[index])), 1))
-            decoded[index] = x
-        base, connection = self.base(x), self.connection(x)
+            if compute_aux:
+                decoded[index] = x
+        base = self.base(x)
+        connection = self.connection(x) if (self.use_propagation or compute_aux) else None
         mask = base
         if self.use_propagation:
             valid = torch.ones_like(base) if valid_mask is None else valid_mask
             reduced = self.reduction(x)
             propagated = self.propagation(reduced, connection, valid)
             mask = base + 0.1 * self.residual(torch.cat((x, propagated - reduced), 1))
-        return NativeOutput(mask, base, self.centerline(x), connection,
-                            self.coverage_2(decoded[1]), self.coverage_4(decoded[2]))
+        if compute_aux:
+            return NativeOutput(mask, base, self.centerline(x), connection,
+                                self.coverage_2(decoded[1]), self.coverage_4(decoded[2]))
+        return NativeOutput(mask, base, None, connection, None, None)
+
+
+NativeCrackNet = ADCNet

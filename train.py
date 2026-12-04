@@ -1,12 +1,30 @@
 import argparse
 from dataclasses import asdict
 import hashlib
+import importlib.util
 import json
 import math
 from pathlib import Path
 import platform
 import random
+import sys
 import time
+
+if __package__ in (None, ""):
+    _pkg_dir = Path(__file__).resolve().parent
+    _pkg_name = _pkg_dir.name if _pkg_dir.name.isidentifier() else "adcnet"
+    if _pkg_dir.name.isidentifier():
+        sys.path.insert(0, str(_pkg_dir.parent))
+    else:
+        _spec = importlib.util.spec_from_file_location(
+            _pkg_name,
+            _pkg_dir / "__init__.py",
+            submodule_search_locations=[str(_pkg_dir)],
+        )
+        _mod = importlib.util.module_from_spec(_spec)
+        sys.modules[_pkg_name] = _mod
+        _spec.loader.exec_module(_mod)
+    __package__ = _pkg_name
 
 import cv2
 import numpy as np
@@ -14,13 +32,21 @@ import torch
 import yaml
 from torch.utils.data import DataLoader
 
-from test7 import ARCHITECTURE
-from test7.data import (NativeDataset, NativeStore, build_splits, collate, records_from_ids,
-                   sha256, split_ids, TARGET_VERSION)
-from test7.losses import NativeLoss
-from test7.metrics import evaluate_records
-from test7.model import NativeCrackNet
-from test7.tiling import InputPolicy
+from . import ARCHITECTURE, SUPPORTED_ARCHITECTURES
+from .data import (
+    NativeDataset,
+    NativeStore,
+    TARGET_VERSION,
+    build_splits,
+    collate,
+    records_from_ids,
+    sha256,
+    split_ids,
+)
+from .losses import NativeLoss
+from .metrics import evaluate_records
+from .model import ADCNet
+from .tiling import InputPolicy
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_ROOT.parent
@@ -33,6 +59,16 @@ def write_json(path, value):
 
 def config_hash(config):
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+def resolve_data_root(data_root):
+    path = Path(data_root)
+    if path.is_absolute():
+        return path.resolve()
+    pkg_candidate = (PACKAGE_ROOT / path).resolve()
+    if pkg_candidate.exists():
+        return pkg_candidate
+    return (PROJECT_ROOT / path).resolve()
 
 
 def load_config(path):
@@ -65,27 +101,43 @@ def optimizer_scheduler(model, training, total_steps, steps_per_epoch):
     optimizer = torch.optim.AdamW(model.parameters(), lr=training["learning_rate"], weight_decay=training["weight_decay"])
     warmup = min(training["warmup_epochs"] * steps_per_epoch, max(0, total_steps - 1))
     minimum = training["min_learning_rate"] / training["learning_rate"]
+
     def scale(step):
         if step < warmup:
             return (step + 1) / warmup
         phase = min(1, (step - warmup) / max(1, total_steps - warmup))
         return minimum + (1 - minimum) * 0.5 * (1 + math.cos(math.pi * phase))
+
     return optimizer, torch.optim.lr_scheduler.LambdaLR(optimizer, scale)
 
 
 def checkpoint_state(model, optimizer, scheduler, scaler, manifest, epoch, updates, pixels, best, validation):
-    return {"architecture": ARCHITECTURE, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(), "manifest": manifest,
-            "completed_epoch": epoch, "updates": updates, "supervised_pixels": pixels, "best": best,
-            "validation": validation, "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
-                "torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}}
+    return {
+        "architecture": ARCHITECTURE,
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "scaler": scaler.state_dict(),
+        "manifest": manifest,
+        "completed_epoch": epoch,
+        "updates": updates,
+        "supervised_pixels": pixels,
+        "best": best,
+        "validation": validation,
+        "rng": {
+            "python": random.getstate(),
+            "numpy": np.random.get_state(),
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        },
+    }
 
 
 def load_checkpoint(path, device="cpu"):
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    if checkpoint["architecture"] != ARCHITECTURE:
-        raise ValueError("Checkpoint architecture mismatch")
-    model = NativeCrackNet(**checkpoint["manifest"]["config"]["model"])
+    if checkpoint.get("architecture") not in SUPPORTED_ARCHITECTURES:
+        raise ValueError(f"Checkpoint architecture mismatch: {checkpoint.get('architecture')!r}")
+    model = ADCNet(**checkpoint["manifest"]["config"]["model"])
     model.load_state_dict(checkpoint["model"], strict=True)
     return model.to(device), checkpoint
 
@@ -99,7 +151,7 @@ def run(config, *, device="auto", output_dir=None, resume=None, overfit_samples=
     torch.set_num_threads(int(training["cpu_threads"]))
     cv2.setNumThreads(1)
     device = resolve_device(device)
-    root = (PROJECT_ROOT / data["root"]).resolve()
+    root = resolve_data_root(data["root"])
     output = Path(output_dir or PACKAGE_ROOT / "artifacts" / "training" / data["dataset"]).resolve()
     output.mkdir(parents=True, exist_ok=True)
     pending_dir = output / ".pending_validation"
@@ -127,7 +179,7 @@ def run(config, *, device="auto", output_dir=None, resume=None, overfit_samples=
                     raise ValueError("Invalid overfit sample count")
                 subset = splits["train"][:overfit_samples]
                 splits = dict(train=subset, validation=subset, test=[])
-        model = NativeCrackNet(**config["model"]).to(device)
+        model = ADCNet(**config["model"]).to(device)
     write_json(output / "splits.json", dict(split_seed=split_seed, overfit_samples=overfit_samples, splits=split_ids(splits)))
     print(f"prepare dataset={data['dataset']} splits={ {k: len(v) for k, v in splits.items()} }", flush=True)
     cache_dir = PACKAGE_ROOT / "artifacts" / "targets" / data["dataset"]
@@ -144,15 +196,36 @@ def run(config, *, device="auto", output_dir=None, resume=None, overfit_samples=
     for epoch in range(epochs):
         dataset.set_epoch(epoch)
         budgets.append(len(dataset.batches(data["batch_size"], epoch)))
-    manifest = {"architecture": ARCHITECTURE, "config": config, "config_sha256": config_hash(config),
-                "dataset_root": str(root), "splits": split_ids(splits), "seed": seed, "split_seed": split_seed,
-                "overfit_samples": overfit_samples, "initialization": "random", "pretrained_sha256": None,
-                "source_sha256": source_hashes, "label_sha256": label_hashes, "target_version": TARGET_VERSION,
-                "input_policy": asdict(policy), "blend": {"sigma": policy.core / 4, "min_weight": 1e-3},
-                "steps_per_epoch": budgets, "parameters": sum(p.numel() for p in model.parameters()),
-                "environment": {"python": platform.python_version(), "torch": torch.__version__,
-                                "numpy": np.__version__, "opencv": cv2.__version__, "device": str(device)},
-                "selection_metric": "native_dice", "updates": 0, "supervised_pixels": 0}
+    manifest = {
+        "architecture": ARCHITECTURE,
+        "config": config,
+        "config_sha256": config_hash(config),
+        "dataset_root": str(root),
+        "splits": split_ids(splits),
+        "seed": seed,
+        "split_seed": split_seed,
+        "overfit_samples": overfit_samples,
+        "initialization": "random",
+        "pretrained_sha256": None,
+        "source_sha256": source_hashes,
+        "label_sha256": label_hashes,
+        "target_version": TARGET_VERSION,
+        "input_policy": asdict(policy),
+        "blend": {"sigma": policy.core / 4, "min_weight": 1e-3},
+        "steps_per_epoch": budgets,
+        "parameters": sum(p.numel() for p in model.parameters()),
+        "inference_parameters": model.inference_parameters(),
+        "environment": {
+            "python": platform.python_version(),
+            "torch": torch.__version__,
+            "numpy": np.__version__,
+            "opencv": cv2.__version__,
+            "device": str(device),
+        },
+        "selection_metric": "native_dice",
+        "updates": 0,
+        "supervised_pixels": 0,
+    }
     optimizer, scheduler = optimizer_scheduler(model, training, sum(budgets), budgets[0])
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and training["amp"])
     criterion = NativeLoss(config["losses"])
@@ -178,9 +251,12 @@ def run(config, *, device="auto", output_dir=None, resume=None, overfit_samples=
     write_json(output / "manifest.json", manifest)
 
     def rng_state():
-        return {"python": random.getstate(), "numpy": np.random.get_state(),
-                "torch": torch.get_rng_state(),
-                "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+        return {
+            "python": random.getstate(),
+            "numpy": np.random.get_state(),
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        }
 
     def pending_checkpoints():
         if not pending_dir.exists():
@@ -216,7 +292,7 @@ def run(config, *, device="auto", output_dir=None, resume=None, overfit_samples=
         improved = {}
         for epoch_number, path in candidates:
             candidate = torch.load(path, map_location="cpu", weights_only=False)
-            if candidate["architecture"] != ARCHITECTURE:
+            if candidate.get("architecture") not in SUPPORTED_ARCHITECTURES:
                 raise ValueError(f"Pending checkpoint architecture mismatch: {path}")
             model.load_state_dict(candidate["model"], strict=True)
             print(f"validation epoch={epoch_number} original_images={len(splits['validation'])}", flush=True)
@@ -332,10 +408,17 @@ def run(config, *, device="auto", output_dir=None, resume=None, overfit_samples=
         torch.save(state, pending_dir / f"epoch_{epoch + 1:04d}.pt")
         for filename in ("last.pt", "recovery.pt"):
             torch.save(state, output / filename)
-        row = {"epoch": epoch + 1, "updates": updates, "supervised_pixels": pixels,
-               "epoch_supervised_pixels": epoch_pixels, "train": {k: v / successful for k, v in totals.items()},
-               "lr": optimizer.param_groups[0]["lr"], "amp_skipped_batches": skipped,
-               "seconds": time.perf_counter() - started, "validation": None}
+        row = {
+            "epoch": epoch + 1,
+            "updates": updates,
+            "supervised_pixels": pixels,
+            "epoch_supervised_pixels": epoch_pixels,
+            "train": {k: v / successful for k, v in totals.items()},
+            "lr": optimizer.param_groups[0]["lr"],
+            "amp_skipped_batches": skipped,
+            "seconds": time.perf_counter() - started,
+            "validation": None,
+        }
         history.append(row)
         write_json(output / "history.json", history)
         write_json(output / "manifest.json", manifest)
@@ -345,21 +428,30 @@ def run(config, *, device="auto", output_dir=None, resume=None, overfit_samples=
     return output
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Native-resolution GCDNet training")
-    parser.add_argument("--config", type=Path, default='./configs/cfd.yaml')
-    parser.add_argument("--device", default="auto")
-    parser.add_argument("--output-dir", type=Path,default='./artifacts/training/3408_2/cfd')
+def main(argv=None, default_config=None):
+    parser = argparse.ArgumentParser(description="Native-resolution ADCNet training")
+    parser.add_argument("--config", type=Path, default=default_config, required=default_config is None,
+                        help="Path to YAML training config")
+    parser.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:0, ...")
+    parser.add_argument("--output-dir", type=Path, default=None,
+                        help="Default: artifacts/training/<dataset>")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--overfit-samples", type=int, default=0)
     parser.add_argument("--epochs", type=int)
-    parser.add_argument("--stop-after-epoch", type=int, help="Pause at an epoch boundary without changing the scheduled budget")
-    args = parser.parse_args()
+    parser.add_argument("--seed", type=int, help="Override training.seed in config")
+    parser.add_argument("--split-seed", type=int, help="Override data.split_seed in config")
+    parser.add_argument("--stop-after-epoch", type=int,
+                        help="Pause at an epoch boundary without changing the scheduled budget")
+    args = parser.parse_args(argv)
     config = load_config(args.config)
     if args.epochs is not None:
         if args.epochs < 1:
             parser.error("--epochs must be positive")
         config["training"]["epochs"] = args.epochs
+    if args.seed is not None:
+        config["training"]["seed"] = args.seed
+    if args.split_seed is not None:
+        config["data"]["split_seed"] = args.split_seed
     run(config, device=args.device, output_dir=args.output_dir, resume=args.resume,
         overfit_samples=args.overfit_samples, stop_after_epoch=args.stop_after_epoch)
 

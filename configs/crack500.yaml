@@ -1,9 +1,9 @@
 data:
   dataset: crack500
-  root: data/crack500
+  root: /public/home/20030011/papers/data/pd/crack500
   batch_size: 2
   workers: 0
-  split_seed: 3049
+  split_seed: 3408
 input:
   full_image_pixels: 327680
   tile_size: 480
@@ -13,11 +13,13 @@ model:
   channels: [24, 48, 96, 160]
   decoder_channels: 48
   difference: true
+  difference_zero_sum: true
+  difference_routing: dynamic
   propagation: true
   propagation_channels: 24
   propagation_iterations: 2
 training:
-  seed: 3049
+  seed: 3408
   epochs: 60
   learning_rate: 0.001
   min_learning_rate: 0.00001

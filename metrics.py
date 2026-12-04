@@ -4,7 +4,7 @@ from scipy import ndimage
 from skimage.morphology import skeletonize
 
 from .data import load_pair
-from .inference import predict_native
+from .inference import predict_native, warmup_model
 
 
 def ratio(a, b, empty=1.0):
@@ -88,15 +88,22 @@ def summarize(rows):
     for name in ("thin", "short"):
         report[f"{name}_skeleton_recall"] = ratio(total(f"{name}_hits"), total(f"{name}_pixels")) if total(f"{name}_pixels") else None
         report[f"{name}_pixels"] = total(f"{name}_pixels")
+    mean_sec = float(np.mean([row["seconds"] for row in rows]))
+    median_sec = float(np.median([row["seconds"] for row in rows]))
     report.update(seam_error_rate=ratio(total("seam_errors"), total("seam_pixels")) if total("seam_pixels") else None,
                   seam_mae=ratio(total("seam_absolute_error"), total("seam_pixels")) if total("seam_pixels") else None,
-                  mean_image_seconds=float(np.mean([row["seconds"] for row in rows])),
+                  mean_image_seconds=mean_sec,
+                  median_image_seconds=median_sec,
+                  fps=float(1.0 / mean_sec) if mean_sec > 0 else None,
                   peak_cuda_mb=max(row["peak_cuda_mb"] for row in rows), sample_count=len(rows))
     return report
 
 
 def evaluate_records(model, records, policy, device, threshold=0.5, amp=False,
-                     stitching="gaussian"):
+                     stitching="gaussian", warmup=0):
+    if warmup > 0 and records:
+        first_image, _ = load_pair(records[0])
+        warmup_model(model, policy, device, shape=first_image.shape[:2], amp=amp, iterations=warmup)
     rows = []
     for record in records:
         image, mask = load_pair(record)
