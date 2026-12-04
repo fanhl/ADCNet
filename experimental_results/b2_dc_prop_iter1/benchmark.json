@@ -1,0 +1,28 @@
+{
+  "source": "/public/home/20030011/papers/adcnet_old/artifacts/exp_rebuttal/b2_dc_prop_iter1/best_dice.pt",
+  "device": "cuda",
+  "amp": true,
+  "warmup": 5,
+  "runs": 50,
+  "stitching": "gaussian",
+  "total_parameters": 747723,
+  "inference_parameters": 747576,
+  "results": [
+    {
+      "shape": "384x544",
+      "height": 384,
+      "width": 544,
+      "mode": "full",
+      "forward_hw": "384x544",
+      "windows": 1,
+      "macs_per_window": 28272820224,
+      "total_gflops": 56.545640448,
+      "mean_ms": 16.190718784928322,
+      "median_ms": 15.9987173974514,
+      "std_ms": 0.6114077796254879,
+      "fps": 61.76378042776481,
+      "peak_cuda_mb": 395.8828125
+    }
+  ],
+  "aux_comparison": null
+}

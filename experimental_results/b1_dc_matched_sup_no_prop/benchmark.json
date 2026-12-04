@@ -1,0 +1,28 @@
+{
+  "source": "/public/home/20030011/papers/adcnet_old/artifacts/exp_rebuttal/b1_dc_matched_sup_no_prop/best_dice.pt",
+  "device": "cuda",
+  "amp": true,
+  "warmup": 5,
+  "runs": 50,
+  "stitching": "gaussian",
+  "total_parameters": 747723,
+  "inference_parameters": 714955,
+  "results": [
+    {
+      "shape": "384x544",
+      "height": 384,
+      "width": 544,
+      "mode": "full",
+      "forward_hw": "384x544",
+      "windows": 1,
+      "macs_per_window": 21484535808,
+      "total_gflops": 42.969071616,
+      "mean_ms": 14.519895240664482,
+      "median_ms": 14.38370905816555,
+      "std_ms": 0.9143854356861245,
+      "fps": 68.8710203087,
+      "peak_cuda_mb": 395.8828125
+    }
+  ],
+  "aux_comparison": null
+}
